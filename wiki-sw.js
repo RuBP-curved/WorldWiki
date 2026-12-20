@@ -1,5 +1,5 @@
-const VERSION='1.2.1';
-const SHA256='f0170decb9cce1eb18f0e6eed943bf14f78f9d0636c827adf64d272bfe8d415f';
+const VERSION='1.3.0';
+const SHA256='603f82f93e111869791107396cf3c025df687f51bf2b89eb8311248a172dd043';
 const page=new URL('./WorldWiki.html',self.location).href;
 const prefix='ww-shell:'+self.registration.scope+':';
 const current=prefix+SHA256;

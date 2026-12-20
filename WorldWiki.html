@@ -956,6 +956,10 @@ async function syncDrive(choice){
   await commitCloud(next,original,changed?result.rows:null);
   if(changed){docs=await latest();channel?.postMessage('saved');if(draft||dirty||busy||/^#template/.test(route))sidebar();else if(route!=='#sync'){const y=scrollY;render();scrollTo(0,y)}}
   notice='동기화 완료 · '+pack.docs.length+'개 문서, 공통 틀 '+pack.templates.length+'개'+(result.conflicts.length?' · 충돌 '+result.conflicts.length+'건 확인 필요':'');
+  if(next.bridge){
+   try{registrationStatus=await registration(next)}catch(e){registrationStatus='대기 · '+e.message}
+   notice+=' · 자동 등재 '+registrationStatus;
+  }
  }catch(e){notice='기기 자료 보존 중 · '+e.message}
  finally{
   working=false;cloudStatus(notice);if(route==='#sync')cloudView();
@@ -970,17 +974,126 @@ function rememberSession(){
 function loadAuth(){
  if(authReady||$('gisAuth')||!navigator.onLine)return;
  const script=document.createElement('script');script.src='https://accounts.google.com/gsi/client';script.id='gisAuth';
- script.onload=()=>{authReady=true;if($('connectDrive'))$('connectDrive').disabled=false};
+ script.onload=()=>{authReady=true;if($('enableReg'))$('enableReg').disabled=false;if($('connectDrive'))$('connectDrive').disabled=false};
  script.onerror=()=>{script.remove();cloudStatus('Google 로그인 모듈을 불러오지 못했습니다. 온라인에서 다시 열어 주세요.')};
  document.head.append(script);
 }
-function authorize(){
- const client=$('clientId').value.trim();
+
+const fileScope='https://www.googleapis.com/auth/drive.file';
+const uploadRoot='https://www.googleapis.com/upload/drive/v3/files/';
+let registrationStatus='';
+function requireReg(ok,msg){if(!ok)throw Error(msg)}
+async function privateFile(id,parent){
+ const f=await (await driveRequest(api+'files/'+enc(id)+'?fields=ownedByMe,shared,trashed,parents,permissions(role)')).json();
+ requireReg(f.ownedByMe&&f.shared===false&&!f.trashed&&f.permissions?.length===1&&f.permissions[0].role==='owner'&&(!parent||same(f.parents,[parent])),'비공개 소유권 또는 폴더 위치 확인 필요');
+}
+async function regFile(role,name,mimeType,parent){
+ const params=new URLSearchParams({spaces:'drive',q:"trashed=false and appProperties has { key='wwreg1' and value='"+role+"' }",fields:'nextPageToken,files(id,mimeType)'});
+ const list=await (await driveRequest(api+'files?'+params)).json();
+ requireReg(!list.nextPageToken&&list.files.length<=1,'등재 파일 중복 확인 필요');
+ const f=list.files[0]||await (await driveRequest(api+'files',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,mimeType,appProperties:{wwreg1:role},parents:parent?[parent]:undefined})})).json();
+ requireReg(f.mimeType===mimeType,'등재 파일 형식 오류');
+ await privateFile(f.id,parent);
+ return f.id;
+}
+async function bindRegistration(){
+ const folder=await regFile('folder','WorldWiki 자동 등재','application/vnd.google-apps.folder');
+ const inbox=await regFile('inbox','WorldWiki 등재함','application/vnd.google-apps.document',folder);
+ const view=await regFile('view','WorldWiki 조회.json','application/json',folder);
+ return {folder,inbox,view};
+}
+function prepareRegistration(state,q,version){
+ requireReg(q.base===version,'원본 변경 · 재검토 필요');
+ requireReg(q.review?.status==='clear'&&q.review.scope?.length&&q.review.conflicts?.length===0&&q.review.links===true&&q.review.spoilers===true,'설정·링크·스포일러 검토 필요');
+ requireReg(Array.isArray(q.items)&&q.items.length,'변경 항목 없음');
+ const rows=structuredClone(state.base),ids=new Set();
+ for(const item of q.items){
+  const old=rows.find(d=>d.id===item.id);
+  requireReg(!ids.has(item.id)&&item.title&&item.id&&(!old||old.title===item.title&&old.type===item.type)&&!rows.some(d=>d.title===item.title&&d!==old),'제목·분류·식별자 충돌');
+  ids.add(item.id);
+  if(old){
+   requireReg(Object.keys(item).every(k=>['title','type','id','body','topTemplates',...(isTemplate(old)?['rows','bands','caption']:[])].includes(k)),'허용되지 않은 수정');
+   requireReg(!old.body||item.body===undefined||item.body.trim(),'본문 삭제 불가');
+   Object.assign(old,item,{updated:q.time});
+  }else{
+   requireReg(!state.heads.some(h=>h.id===item.id),'삭제된 문서 확인 필요');
+   rows.push({...item,updated:q.time});
+  }
+ }
+ checked(rows);
+ const titles=new Set(rows.map(d=>d.title));
+ for(const d of rows.filter(d=>ids.has(d.id))){
+  const raw=[d.body,d.topTemplates,d.rows?.flat().join('\n'),JSON.stringify(d.bands)].join('\n');
+  for(const m of raw.matchAll(/\[\[([^\]|]+)(?:\|[^\]]*)?\]\]|\[include\(([^,)]+)/g))
+   requireReg(titles.has((m[1]||m[2]).trim()),'연결 대상 확인 필요');
+  for(const b of d.bands||[])for(const x of [b,...b.items])requireReg(!x.target||titles.has(x.target),'탐색 대상 확인 필요');
+  const links=Array.from((d.body.split('\n관련 문서\n')[1]||'').matchAll(/\[\[([^\]|]+)/g),m=>m[1]);
+  requireReg(links.length===new Set(links).size,'관련 문서 중복');
+ }
+ return {format:'worldwiki-delta1',key:q.id,changes:changesFor(state,rows),review:q.review};
+}
+async function regVersion(state){
+ const data=new TextEncoder().encode(JSON.stringify([...state.seen].sort()));
+ return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data)),x=>x.toString(16).padStart(2,'0')).join('');
+}
+async function registration(state){
+ const {folder,inbox,view}=state.bridge;
+ await Promise.all([privateFile(folder),privateFile(inbox,folder),privateFile(view,folder)]);
+ const readBox=async()=> (await (await driveRequest(api+'files/'+enc(inbox)+'/export?mimeType=text%2Fplain',{cache:'no-store'})).text()).trim();
+ const readView=async()=> (await driveRequest(api+'files/'+enc(view)+'?alt=media',{cache:'no-store'})).text();
+ const meta=await (await driveRequest(api+'files/'+enc(view)+'?fields=size')).json();
+ const prior=Number(meta.size)?await readView():'',challenge=prior?JSON.parse(prior).challenge:crypto.randomUUID();
+ requireReg(challenge,'연결 확인값 오류');
+ const raw=await readBox(),q=raw?JSON.parse(raw):null;
+ const paired=!!prior&&q?.challenge===challenge;
+ let status='채팅 연결 확인 대기',version=await regVersion(state);
+ if(paired){
+  status='연결 완료';
+  if(project(state).conflicts.length)status='충돌 · 동기화 확인 필요';
+  else if(q.id){
+   requireReg(/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(q.id)&&Number.isSafeInteger(q.time),'요청 형식 오류');
+   if(!state.seen.includes(q.id)){
+    try{
+     const batch=prepareRegistration(state,q,version);
+     await verifyBackupMedia(batch.changes.map(c=>c.value));
+     requireReg(!dirty&&!busy&&!draft,'편집 종료 후 재검토');
+     const latestState=await snapshot();
+     requireReg(latestState.state.serial===state.serial&&same(latestState.rows,state.base)&&raw===await readBox(),'새 변경 · 재검토 필요');
+     const remote=await pull(state);
+     requireReg(!remote.batches.length&&remote.files.size===state.seen.length,'원본 변경 · 재검토 필요');
+     await pushBatch(batch);
+     again=true;
+     return '접수 · 저장 검증 대기';
+    }catch(e){status='보류 · '+e.message}
+   }else{
+    const remote=await pull(state);
+    requireReg(remote.files.has(q.id)&&!remote.batches.length,'저장 검증 대기');
+    const saved=await (await driveRequest(api+'files/'+enc(remote.files.get(q.id))+'?alt=media')).json();
+    requireReg(saved.key===q.id&&same(saved.review,q.review)&&q.items.every(i=>{
+     const value=saved.changes.find(c=>c.id===i.id)?.value;
+     return value&&value.updated===q.time&&Object.keys(i).every(k=>k==='updated'||same(value[k],i[k]));
+    }),'기존 요청과 내용 불일치');
+    status='반영 완료';
+   }
+  }
+ }
+ const output=JSON.stringify({challenge,inbox,status,request:paired?q.id:null,version,rows:paired&&!project(state).conflicts.length?state.base:undefined});
+ if(prior!==output){
+  await privateFile(view,folder);
+  await driveRequest(uploadRoot+enc(view)+'?uploadType=media',{method:'PATCH',headers:{'Content-Type':'application/json'},body:output});
+  requireReg(await readView()===output,'조회 사본 재확인 필요');
+ }
+ return status;
+}
+
+function authorize(event){
+ const enable=event?.target?.id==='enableReg'||!!cloud.bridge;
+ const client=cloud.client||$('clientId').value.trim();
  if(!/^[\w-]+\.apps\.googleusercontent\.com$/.test(client))return cloudStatus('웹 애플리케이션용 클라이언트 ID를 확인하세요.');
  if(working||!authReady)return;
  working=true;cloudStatus('Google 계정 확인 중…');
  function failed(msg){working=false;access='';rememberSession();cloudStatus(msg);if(route==='#sync')cloudView()}
- try{google.accounts.oauth2.initTokenClient({client_id:client,scope:driveScope,include_granted_scopes:false,
+ try{google.accounts.oauth2.initTokenClient({client_id:client,scope:driveScope+(enable?' '+fileScope:''),include_granted_scopes:false,
  error_callback:()=>failed('로그인 창을 확인하고 다시 연결하세요.'),
  callback:async token=>{
   try{
@@ -990,6 +1103,10 @@ function authorize(){
    const {state,rows}=await snapshot();
    if(!user?.permissionId||(state.account&&(state.account!==user.permissionId||state.client!==client)))throw Error('기존 서고와 같은 계정과 클라이언트 ID로 연결하세요.');
    if(!state.account&&!confirm((user.emailAddress||'선택한 Google 계정')+'의 비공개 앱 저장소와 이 기기의 문서 및 첨부 파일을 합칠까요? 이 브라우저의 서고는 이 계정에 연결됩니다.'))throw Error('연결을 취소했습니다.');
+   if(enable){
+    requireReg(token.scope?.split(' ').includes(fileScope),'등재용 파일 권한이 필요합니다.');
+    state.bridge=await bindRegistration();
+   }
    state.account=user.permissionId;state.client=client;await commitCloud(state,rows,null);rememberSession();
    working=false;await syncDrive();
   }catch(e){failed(e.message)}
@@ -1005,7 +1122,18 @@ function cloudView(){
  live?'<button class="primary" id="syncNow">지금 동기화</button> <button id="stopDrive">연결 일시 중지</button>':
  '<label>Google OAuth 클라이언트 ID<input id="clientId" autocomplete="off" placeholder="…apps.googleusercontent.com" value="'+esc(cloud.client||'')+'" '+(cloud.client?'readonly':'')+'></label><button class="primary" id="connectDrive" disabled>Google 계정 연결</button><p>Google Cloud에서 Drive API를 켜고 웹 클라이언트의 승인된 JavaScript 원본에 <code>'+esc(location.origin)+'</code>을 등록하세요. 모든 기기에 같은 ID를 사용하세요.</p>')+
  '<p class="muted">연결 중에는 저장할 때와 서고로 돌아올 때 자동 동기화합니다. 창을 닫거나 인증이 만료되면 다시 연결하세요. 초안은 이 기기에만 남습니다. 공유 기기에서는 별도 브라우저 프로필을 사용하세요.</p></div>'+
+ (usable?'<section class="panel"><h2>채팅 자동 등재</h2><p>Drive에 비공개 조회 사본과 등재함을 만듭니다. 연결 확인 후 숨긴 설정과 첨부 파일도 사본에 포함됩니다. 원본은 앱 전용 저장소에 유지됩니다.</p>'+
+ (cloud.bridge?'<p>'+esc(registrationStatus||'연결 후 확인')+'</p><button id="disableReg">이 기기에서 자동 등재 중지</button>':
+ '<button id="enableReg" class="primary">자동 등재 연결</button>')+'</section>':'')+
  '<h2>충돌한 버전 · '+conflicts.length+'건</h2><div id="versions"></div>';
+ if($('enableReg')){
+  $('enableReg').onclick=authorize;$('enableReg').disabled=!authReady;loadAuth()
+ }
+ if($('disableReg'))$('disableReg').onclick=async()=>{
+  if(working)return;
+  const {state,rows}=await snapshot();delete state.bridge;await commitCloud(state,rows,null);
+  registrationStatus='';notice='이 기기에서 중지됨 · Drive 사본은 유지됩니다.';cloudView()
+ };
  if($('connectDrive')){$('connectDrive').onclick=authorize;$('connectDrive').disabled=!authReady;loadAuth()}
  if($('syncNow'))$('syncNow').onclick=()=>syncDrive();
  if($('stopDrive'))$('stopDrive').onclick=()=>{if(working)return;access='';rememberSession();cloudStatus('연결 일시 중지 · 기기 자료 유지');cloudView()};
@@ -1027,7 +1155,7 @@ function cloudView(){
   $('versions').append(box);
  }
 }
-const APP_VERSION='1.2.1';
+const APP_VERSION='1.3.0';
 function startUpdates(){
  const label=$('updateState'),check=$('updateCheck'),sw=navigator.serviceWorker;
  const show=msg=>label.textContent='v'+APP_VERSION+' · '+msg;
