@@ -62,13 +62,14 @@ let db,docs=[],draft=null,dirty=false,route='',busy=false,channel;
 const doc=id=>docs.find(d=>d.id===id);
 const sorted=()=>[...docs].sort((a,b)=>b.updated-a.updated);
 const url=d=>isTemplate(d)?viewURL(d):'#doc/'+enc(d.id);
-const link=d=>'<a href="'+url(d)+'">'+esc(d.title)+'</a>';
+const displayTitle=d=>templates.some(t=>t.bands?.some(b=>b.name==='???'&&b.target===d.title))?'???':d.title;
+const link=d=>'<a href="'+url(d)+'">'+esc(displayTitle(d))+'</a>';
 const btn=(href,title,primary=false)=>'<a class="button '+(primary?'primary':'')+'" href="'+href+'">'+title+'</a>';
 const newLink=t=>'#new/'+enc(t);
 function latest(){return new Promise((resolve,reject)=>{const q=db.transaction('docs').objectStore('docs').getAll();q.onsuccess=()=>{templates=q.result.filter(isTemplate);resolve(q.result.filter(d=>!isTemplate(d)))};q.onerror=()=>reject(q.error)})}
 function change(fn){return new Promise((resolve,reject)=>{const tx=db.transaction('docs','readwrite'),s=tx.objectStore('docs'),q=s.getAll();let reason; q.onsuccess=()=>{try{fn(s,q.result)}catch(e){reason=e;tx.abort()}};tx.oncomplete=()=>{resolve();scheduleSync()};tx.onabort=()=>reject(reason||tx.error||Error('저장 중단'))})}
 function sidebar(){$('side').innerHTML='<section class="box"><a href="#templates">틀 관리</a></section><section class="box"><h2>문서 분류</h2>'+types.map(t=>'<a href="#type/'+enc(t)+'">'+t+'<small>'+docs.filter(d=>d.type===t).length+'</small></a>').join('')+'</section><section class="box"><h2>최근 수정</h2>'+(sorted().slice(0,5).map(link).join('')||'<small>저장한 문서가 여기에 표시됩니다.</small>')+'</section>'}
-function rows(list,empty='등록된 문서가 없습니다.'){return list.map(d=>'<a class="row" href="'+url(d)+'"><b>'+esc(d.title)+'</b><small>'+d.type+'</small></a>').join('')||'<p class="empty">'+empty+'</p>'}
+function rows(list,empty='등록된 문서가 없습니다.'){return list.map(d=>'<a class="row" href="'+url(d)+'"><b>'+esc(displayTitle(d))+'</b><small>'+d.type+'</small></a>').join('')||'<p class="empty">'+empty+'</p>'}
 function heading(title,action=''){return '<div class="crumb"><a href="#home">대문</a>　/　세계관 서고</div><div class="toolbar"><h1>'+esc(title)+'</h1>'+action+'</div>'}
 function edges(collection){const lines=[];for(const d of collection)for(const r of d.relations){const target=doc(r.to);if(target)lines.push('<div class="edge">'+link(d)+'<span>'+esc(r.label)+'</span>'+link(target)+'</div>')}return '<div class="edges">'+(lines.join('')||'<p class="empty">인물 문서의 편집 화면에서 다른 인물과의 관계를 추가하세요.</p>')+'</div>'}
 function article(d){if(d.type==="인물"){readerCleanup=stageReader(d);return}
@@ -360,7 +361,7 @@ function templateManager(){
   const users=docs.filter(d=>usesTemplate(d,t)),card=el('section',{class:'templateCard'});
   const top=el('div',{class:'toolbar'},el('a',{href:viewURL(t)},t.title),el('a',{class:'button',href:templateURL(t)},'편집'));
   card.append(top,el('small',{},t.kind+' · 사용 문서 '+users.length+'개'),templateView(t));
-  if(users.length)card.append(line(...users.map(d=>el('a',{href:url(d)},d.title))));
+  if(users.length)card.append(line(...users.map(d=>el('a',{href:url(d)},displayTitle(d)))));
   const copy=action('삽입 문법 보기',()=>{const {body}=dialog('삽입 문법');const code=el('textarea',{readonly:''});code.value=includeCode(t,new Map(variables(t).map(k=>[k,'입력값'])));body.append(code);code.select()});
   const remove=action('삭제',async()=>{
    if(!confirm('‘'+templateName(t)+'’ 틀을 삭제할까요?'))return;
@@ -505,7 +506,7 @@ async function draftOp(mode,key,value){const conn=await draftDB();return new Pro
 function persistDraft(){clearTimeout(draftTimer);if(!editorKey||!draft||!dirty)return;const key=editorKey;return draftOp('put',key,structuredClone(draft)).then(()=>{if(editorKey===key&&$('draftState'))$('draftState').textContent='초안 저장됨'},()=>{if($('draftState'))$('draftState').textContent='초안 저장 실패 · 저장 공간을 확인하세요.'})}
 function touch(){dirty=true;clearTimeout(draftTimer);if($('draftState'))$('draftState').textContent='초안 저장 중…';draftTimer=setTimeout(persistDraft,200)}
 document.addEventListener('visibilitychange',()=>{if(document.hidden)persistDraft()});window.addEventListener('pagehide',persistDraft);
-function wikiLink(raw){const [title,...label]=raw.split('|');const target=[...docs,...templates].find(d=>d.title===title.trim())||(draft?.title===title.trim()?draft:null);return target?el('a',{href:url(target)},label.join('|')||title):el('span',{class:'broken'},label.join('|')||title)}
+function wikiLink(raw){const [title,...label]=raw.split('|');const target=[...docs,...templates].find(d=>d.title===title.trim())||(draft?.title===title.trim()?draft:null);return target?el('a',{href:url(target)},displayTitle(target)==='???'?'???':label.join('|')||title):el('span',{class:'broken'},label.join('|')||title)}
 function markup(raw,c,run=()=>{},depth=0){const out=document.createDocumentFragment();if(depth>12){out.append(raw);return out}
  const pattern=/\[\[([^\[\]\n]+)\]\]|\{\{(asset|stat|effect|interact):([^{}\n]*)\}\}|\[(b|i|u|s|size|color|link|note|table|fold|person|box|quote)(?:=([^\]\n]*))?\]([\s\S]*?)\[\/\4\]|\[include\(틀:((?:\\[\s\S]|[^\\)])*)\)\]/g;let last=0;
  for(const m of raw.matchAll(pattern)){out.append(raw.slice(last,m.index));last=m.index+m[0].length;if(m[7]!==undefined){out.append(c.inTemplate?m[0]:includeView(m[7],c.owner));continue}if(m[1]){out.append(wikiLink(m[1]));continue}
@@ -1022,7 +1023,7 @@ function prepareRegistration(state,q,version){
     const assets=old.bands.flatMap(b=>[b,...b.items]);
     for(const b of patch.bands)for(const x of [b,...b.items]){
      if(x.image?.startsWith('@media:')){
-      const matches=assets.filter(a=>a.name===x.name&&a.image&&'@media:'+a.image.length===x.image);
+      const matches=assets.filter(a=>a.image&&'@media:'+a.image.length===x.image);
       requireReg(matches.length===1,'기존 이미지 확인 필요');
       x.image=matches[0].image;
      }
@@ -1169,7 +1170,7 @@ function cloudView(){
   $('versions').append(box);
  }
 }
-const APP_VERSION='1.3.1';
+const APP_VERSION='1.3.2';
 function startUpdates(){
  const label=$('updateState'),check=$('updateCheck'),sw=navigator.serviceWorker;
  const show=msg=>label.textContent='v'+APP_VERSION+' · '+msg;
